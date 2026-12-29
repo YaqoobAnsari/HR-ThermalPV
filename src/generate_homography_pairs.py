@@ -1,6 +1,11 @@
 """
-Homography Pair Generation for HR-ThermalPV Dataset
-Generates training pairs with controlled geometric transformations
+Homography pair generation for THED-PV (paper Section IV.B, Algorithm 1).
+
+Pairs are generated from the full 640x512 enhanced frame:
+  1. sample a 256x256 window A at p;  2. translate it by tau to p' for the target overlap;
+  3. displace its corners b_i by 15-50 px per axis to q_i;  4. solve G with G(b_i) = q_i;
+  5. resample the frame, I'(x) = I(Gx);  6. crop A from I at p and B from I' at p'.
+The stored matrix maps patch A to patch B:  H_AB = T(-p') G^-1 T(p), scaled so that h33 = 1.
 """
 
 import cv2
@@ -23,258 +28,109 @@ class HomographyPairGenerator:
         self,
         patch_size: int = 256,
         perturbation_range: Tuple[int, int] = (15, 50),
-        overlap_range: Tuple[float, float] = (0.55, 0.85),
+        overlap_range: Tuple[float, float] = (0.25, 0.55),
         center_bias: float = 0.2,
-        max_attempts: int = 100
+        max_attempts: int = 1000,
+        seed: int = 42
     ):
         """
         Args:
             patch_size: Size of patches to extract (default 256x256)
             perturbation_range: Min and max pixel perturbation for corners
             overlap_range: Min and max overlap ratio between patches
-            center_bias: Bias towards center of image (0=uniform, 1=center only)
+            center_bias: Standard deviation of the window centre, as a fraction of the frame size (0 = uniform)
             max_attempts: Maximum attempts to generate valid pair
+            seed: Random seed
         """
         self.patch_size = patch_size
         self.perturbation_range = perturbation_range
         self.overlap_range = overlap_range
         self.center_bias = center_bias
         self.max_attempts = max_attempts
+        self.rng = np.random.default_rng(seed)
         
         logger.info(f"Initialized HomographyPairGenerator:")
         logger.info(f"  Patch size: {patch_size}x{patch_size}")
         logger.info(f"  Perturbation range: {perturbation_range}")
         logger.info(f"  Overlap range: {overlap_range}")
     
-    def sample_patch_location(self, img_shape: Tuple[int, int]) -> Tuple[int, int]:
-        """Sample patch top-left corner with center bias"""
+    def sample_patch_location(self, img_shape: Tuple[int, int]) -> np.ndarray:
+        """Sample the top-left corner p = (x, y) of patch A with center bias."""
         h, w = img_shape
-        
-        # Available space for top-left corner
-        max_y = h - self.patch_size
-        max_x = w - self.patch_size
-        
-        if max_y <= 0 or max_x <= 0:
-            raise ValueError(f"Image too small for patch size {self.patch_size}")
-        
-        # Center-biased sampling using normal distribution
+        n = self.patch_size
+        if h < n or w < n:
+            raise ValueError(f"Image too small for patch size {n}")
         if self.center_bias > 0:
-            center_y = max_y / 2
-            center_x = max_x / 2
-            std_y = max_y / 2 * (1 - self.center_bias)
-            std_x = max_x / 2 * (1 - self.center_bias)
-            
-            y = int(np.clip(np.random.normal(center_y, std_y), 0, max_y))
-            x = int(np.clip(np.random.normal(center_x, std_x), 0, max_x))
+            x = self.rng.normal(w / 2, self.center_bias * w) - n / 2
+            y = self.rng.normal(h / 2, self.center_bias * h) - n / 2
         else:
-            y = np.random.randint(0, max_y + 1)
-            x = np.random.randint(0, max_x + 1)
-        
-        return y, x
-    
-    def get_patch_corners(self, top_left: Tuple[int, int]) -> np.ndarray:
-        """Get four corners of patch as [x, y] coordinates"""
-        y, x = top_left
-        corners = np.array([
-            [x, y],                                    # Top-left
-            [x + self.patch_size, y],                  # Top-right
-            [x + self.patch_size, y + self.patch_size],# Bottom-right
-            [x, y + self.patch_size]                   # Bottom-left
-        ], dtype=np.float32)
-        return corners
-    
-    def perturb_corners(
-        self,
-        corners: np.ndarray,
-        img_shape: Tuple[int, int]
-    ) -> Optional[np.ndarray]:
-        """Randomly perturb corner points within valid image bounds"""
-        h, w = img_shape
-        rho_min, rho_max = self.perturbation_range
-        
-        perturbed = corners.copy()
-        
-        for i in range(4):
-            # Random perturbation in x and y
-            delta_x = np.random.randint(-rho_max, rho_max + 1)
-            delta_y = np.random.randint(-rho_max, rho_max + 1)
-            
-            # Ensure perturbation is at least rho_min
-            if abs(delta_x) < rho_min:
-                delta_x = rho_min if delta_x >= 0 else -rho_min
-            if abs(delta_y) < rho_min:
-                delta_y = rho_min if delta_y >= 0 else -rho_min
-            
-            perturbed[i, 0] += delta_x
-            perturbed[i, 1] += delta_y
-            
-            # Check bounds
-            if not (0 <= perturbed[i, 0] < w and 0 <= perturbed[i, 1] < h):
-                return None  # Out of bounds
-        
-        return perturbed
-    
-    def slide_patch(
-        self,
-        top_left: Tuple[int, int],
-        img_shape: Tuple[int, int],
-        direction: Optional[str] = None
-    ) -> Optional[Tuple[int, int]]:
-        """Slide patch in a direction maintaining overlap"""
-        h, w = img_shape
-        y, x = top_left
-        
-        # Target overlap ratio
-        target_overlap = np.random.uniform(*self.overlap_range)
-        slide_distance = int(self.patch_size * (1 - target_overlap))
-        
-        # Random direction if not specified
-        if direction is None:
-            direction = np.random.choice(['up', 'down', 'left', 'right', 
-                                         'up-left', 'up-right', 
-                                         'down-left', 'down-right'])
-        
-        # Apply slide
-        new_y, new_x = y, x
-        if 'up' in direction:
-            new_y -= slide_distance
-        if 'down' in direction:
-            new_y += slide_distance
-        if 'left' in direction:
-            new_x -= slide_distance
-        if 'right' in direction:
-            new_x += slide_distance
-        
-        # Check bounds
-        if (new_y < 0 or new_y + self.patch_size > h or
-            new_x < 0 or new_x + self.patch_size > w):
-            return None
-        
-        return new_y, new_x
-    
-    def compute_homography(
-        self,
-        corners1: np.ndarray,
-        corners2: np.ndarray
-    ) -> np.ndarray:
-        """Compute homography matrix from corner correspondences"""
-        H, _ = cv2.findHomography(corners1, corners2, 0)
-        if H is None:
-            raise ValueError("Failed to compute homography")
-        return H
-    
-    def compute_4point_params(
-        self,
-        corners1: np.ndarray,
-        corners2: np.ndarray
-    ) -> np.ndarray:
-        """Compute 4-point parameterization (displacement vector)"""
-        # This is what HomographyNet uses
-        delta = corners2 - corners1
-        return delta.flatten()  # Shape: (8,)
-    
-    def warp_image(
-        self,
-        img: np.ndarray,
-        H: np.ndarray
-    ) -> np.ndarray:
-        """Apply homography transformation to image"""
+            x, y = self.rng.uniform(0, w - n), self.rng.uniform(0, h - n)
+        return np.array([int(np.clip(x, 0, w - n)), int(np.clip(y, 0, h - n))])
+
+    def get_patch_corners(self, top_left: np.ndarray) -> np.ndarray:
+        """Four corners (x, y) of a patch: top-left, top-right, bottom-right, bottom-left."""
+        x, y = top_left
+        n = self.patch_size
+        return np.float32([[x, y], [x + n, y], [x + n, y + n], [x, y + n]])
+
+    def sample_translation(self) -> np.ndarray:
+        """Translation tau = (dx, dy) that gives the target overlap ratio."""
+        overlap = self.rng.uniform(*self.overlap_range)
+        direction = np.array([[1, 0], [-1, 0], [0, 1], [0, -1],
+                              [1, 1], [1, -1], [-1, 1], [-1, -1]][self.rng.integers(8)])
+        diagonal = np.abs(direction).sum() == 2
+        distance = self.patch_size * (1 - (np.sqrt(overlap) if diagonal else overlap))
+        return np.round(direction * distance).astype(int)
+
+    def perturb_corners(self, corners: np.ndarray) -> np.ndarray:
+        """Displace each corner by 15-50 px (default) along x and along y, with random signs."""
+        magnitude = self.rng.uniform(*self.perturbation_range, (4, 2))
+        sign = self.rng.choice([-1, 1], (4, 2))
+        return corners + (magnitude * sign).astype(np.float32)
+
+    def generate_pair(self, img: np.ndarray) -> Optional[dict]:
+        """Generate one valid pair, or None after max_attempts."""
         h, w = img.shape[:2]
-        warped = cv2.warpPerspective(img, H, (w, h))
-        return warped
-    
-    def validate_pair(
-        self,
-        img: np.ndarray,
-        patch1_tl: Tuple[int, int],
-        patch2_tl: Tuple[int, int],
-        corners2: np.ndarray
-    ) -> bool:
-        """Validate that warped patch has no black padding"""
-        y, x = patch2_tl
-        
-        # Extract patch region
-        patch = img[y:y+self.patch_size, x:x+self.patch_size]
-        
-        # Check for black padding (zeros)
-        if patch.shape != (self.patch_size, self.patch_size):
-            return False
-        
-        # Check if any pixel is exactly zero (padding)
-        if np.any(patch == 0):
-            return False
-        
-        # Check corner points are within patch bounds
-        for corner in corners2:
-            cx, cy = corner
-            if not (x <= cx < x + self.patch_size and y <= cy < y + self.patch_size):
-                return False
-        
-        return True
-    
-    def generate_pair(
-        self,
-        img: np.ndarray
-    ) -> Optional[dict]:
-        """Generate a single valid homography pair"""
-        
-        for attempt in range(self.max_attempts):
-            try:
-                # 1. Sample initial patch location
-                patch1_tl = self.sample_patch_location(img.shape)
-                corners1 = self.get_patch_corners(patch1_tl)
-                
-                # 2. Slide to get second patch with overlap
-                patch2_tl = self.slide_patch(patch1_tl, img.shape)
-                if patch2_tl is None:
-                    continue
-                
-                # 3. Perturb corners
-                corners2 = self.get_patch_corners(patch2_tl)
-                corners2_perturbed = self.perturb_corners(corners2, img.shape)
-                if corners2_perturbed is None:
-                    continue
-                
-                # 4. Compute homography
-                H = self.compute_homography(corners1, corners2_perturbed)
-                H_inv = np.linalg.inv(H)
-                
-                # 5. Warp image
-                warped_img = self.warp_image(img, H_inv)
-                
-                # 6. Validate no black padding
-                if not self.validate_pair(warped_img, patch1_tl, patch2_tl, corners2_perturbed):
-                    continue
-                
-                # 7. Extract patches
-                y1, x1 = patch1_tl
-                y2, x2 = patch2_tl
-                
-                patch_A = img[y1:y1+self.patch_size, x1:x1+self.patch_size]
-                patch_B = warped_img[y2:y2+self.patch_size, x2:x2+self.patch_size]
-                
-                # 8. Compute 4-point parameterization
-                delta_4pt = self.compute_4point_params(corners1, corners2_perturbed)
-                
-                return {
-                    'patch_A': patch_A,
-                    'patch_B': patch_B,
-                    'homography_matrix': H,
-                    '4point_params': delta_4pt,
-                    'corners1': corners1,
-                    'corners2': corners2_perturbed,
-                    'patch1_tl': patch1_tl,
-                    'patch2_tl': patch2_tl,
-                    'attempts': attempt + 1
-                }
-                
-            except Exception as e:
-                logger.debug(f"Attempt {attempt+1} failed: {e}")
+        n = self.patch_size
+
+        for attempt in range(1, self.max_attempts + 1):
+            p = self.sample_patch_location((h, w))
+            p2 = p + self.sample_translation()
+            if p2.min() < 0 or p2[0] + n > w or p2[1] + n > h:
                 continue
-        
+            b = self.get_patch_corners(p2)
+            q = self.perturb_corners(b)
+            # Corners inside the frame mean that patch B has no padding
+            if (q < 0).any() or (q[:, 0] > w - 1).any() or (q[:, 1] > h - 1).any():
+                continue
+            if not cv2.isContourConvex(q):
+                continue
+
+            G = cv2.getPerspectiveTransform(b, q)
+            warped = cv2.warpPerspective(img, G, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+
+            def T(v):
+                return np.array([[1, 0, v[0]], [0, 1, v[1]], [0, 0, 1]], dtype=np.float64)
+            H = T(-p2) @ np.linalg.inv(G) @ T(p)
+            H /= H[2, 2]
+
+            corners_a = self.get_patch_corners((0, 0))
+            projected = cv2.perspectiveTransform(corners_a[None], H)[0]
+            return {
+                'patch_A': img[p[1]:p[1] + n, p[0]:p[0] + n],
+                'patch_B': warped[p2[1]:p2[1] + n, p2[0]:p2[0] + n],
+                'homography_matrix': H,
+                '4point_params': (projected - corners_a).flatten(),
+                'corners1': self.get_patch_corners(p),
+                'corners2': q,
+                'patch1_tl': p.tolist(),
+                'patch2_tl': p2.tolist(),
+                'attempts': attempt
+            }
+
         logger.warning(f"Failed to generate valid pair after {self.max_attempts} attempts")
         return None
-    
+
     def save_pair(
         self,
         pair_data: dict,
@@ -302,7 +158,8 @@ class HomographyPairGenerator:
             'patch2_topleft': pair_data['patch2_tl'],
             'corners1': pair_data['corners1'].tolist(),
             'corners2': pair_data['corners2'].tolist(),
-            'attempts': pair_data['attempts']
+            'attempts': pair_data['attempts'],
+            'source_image': pair_data.get('source_image')
         }
         
         with open(sample_dir / "metadata.json", 'w') as f:
@@ -312,7 +169,7 @@ class HomographyPairGenerator:
 def process_dataset(
     input_dir: Path,
     output_dir: Path,
-    num_pairs_per_image: int = 2,
+    num_pairs_per_image: int = 8,
     **generator_kwargs
 ):
     """Generate homography pairs for entire dataset"""
@@ -325,7 +182,7 @@ def process_dataset(
     generator = HomographyPairGenerator(**generator_kwargs)
     
     # Find all preprocessed images
-    image_files = sorted(list(input_dir.rglob("*.tiff")) + list(input_dir.rglob("*.tif")))
+    image_files = sorted(p for p in input_dir.rglob("*") if p.suffix.lower() in (".tif", ".tiff"))
     
     if not image_files:
         raise ValueError(f"No images found in {input_dir}")
@@ -339,9 +196,13 @@ def process_dataset(
     
     for img_path in tqdm(image_files, desc="Generating homography pairs"):
         # Read image
-        img = cv2.imread(str(img_path), cv2.IMREAD_GRAYSCALE)
+        img = cv2.imread(str(img_path), cv2.IMREAD_UNCHANGED)
         if img is None:
             logger.error(f"Failed to read {img_path}")
+            failed_images.append(str(img_path))
+            continue
+        if img.shape != (512, 640):
+            logger.error(f"Expected a full 640x512 frame, got {img.shape[::-1]}: {img_path}")
             failed_images.append(str(img_path))
             continue
         
@@ -351,6 +212,7 @@ def process_dataset(
             pair_data = generator.generate_pair(img)
             
             if pair_data is not None:
+                pair_data['source_image'] = img_path.relative_to(input_dir).as_posix()
                 generator.save_pair(pair_data, output_dir, sample_counter)
                 sample_counter += 1
                 pairs_generated += 1
@@ -374,22 +236,23 @@ def process_dataset(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate homography pairs for HR-ThermalPV dataset"
+        description="Generate homography pairs for THED-PV dataset"
     )
     parser.add_argument('--input_dir', type=str, required=True,
-                        help='Directory with preprocessed images')
+                        help='Directory with enhanced 640x512 frames')
     parser.add_argument('--output_dir', type=str, required=True,
                         help='Output directory for homography pairs')
-    parser.add_argument('--num_pairs', type=int, default=2,
-                        help='Number of pairs per image (default: 2)')
+    parser.add_argument('--num_pairs', type=int, default=8,
+                        help='Number of pairs per 640x512 frame (default: 8)')
     parser.add_argument('--patch_size', type=int, default=256,
                         help='Patch size (default: 256)')
     parser.add_argument('--perturbation_range', type=int, nargs=2, default=[15, 50],
                         help='Min and max perturbation in pixels (default: 15 50)')
-    parser.add_argument('--overlap_range', type=float, nargs=2, default=[0.55, 0.85],
-                        help='Min and max overlap ratio (default: 0.55 0.85)')
+    parser.add_argument('--overlap_range', type=float, nargs=2, default=[0.25, 0.55],
+                        help='Min and max overlap ratio (default: 0.25 0.55)')
     parser.add_argument('--center_bias', type=float, default=0.2,
-                        help='Center bias factor 0-1 (default: 0.2)')
+                        help='Std of the window centre as a fraction of the frame size (default: 0.2)')
+    parser.add_argument('--seed', type=int, default=42, help='Random seed (default: 42)')
     
     args = parser.parse_args()
     
@@ -400,7 +263,8 @@ def main():
         patch_size=args.patch_size,
         perturbation_range=tuple(args.perturbation_range),
         overlap_range=tuple(args.overlap_range),
-        center_bias=args.center_bias
+        center_bias=args.center_bias,
+        seed=args.seed
     )
 
 

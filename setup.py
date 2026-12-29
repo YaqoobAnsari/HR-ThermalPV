@@ -43,6 +43,7 @@ setup(
         "pandas>=1.3.0",
         "matplotlib>=3.4.0",
         "scikit-image>=0.18.0",
+        "requests>=2.28.0",
     ],
     extras_require={
         "dev": [

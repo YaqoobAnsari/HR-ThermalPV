@@ -98,6 +98,9 @@ class HomographyVisualizer:
         img_a_path = pair_dir / "patch_A.tiff"
         img_b_path = pair_dir / "patch_B.tiff"
         
+        if not img_a_path.exists():  # Zenodo example pairs are PNG
+            img_a_path, img_b_path = pair_dir / "patch_A.png", pair_dir / "patch_B.png"
+        
         if not img_a_path.exists() or not img_b_path.exists():
             raise FileNotFoundError(f"Images not found in {pair_dir}")
         
@@ -106,9 +109,11 @@ class HomographyVisualizer:
         data['img2_path'] = str(img_b_path)
         
         # Load homography matrix
-        H_path = pair_dir / "H_matrix.npy"
+        H_path = pair_dir / "homography_matrix.npy"
         if H_path.exists():
             data['H_gt'] = np.load(H_path)
+        elif (pair_dir / "H.txt").exists():  # Zenodo example pairs
+            data['H_gt'] = np.loadtxt(pair_dir / "H.txt")
         
         # Load metadata
         metadata_path = pair_dir / "metadata.txt"
@@ -226,6 +231,9 @@ class HomographyVisualizer:
             max_matches: Maximum number of matches to display
             output_path: Path to save figure
         """
+        if inlier_mask is not None:
+            inlier_mask = np.asarray(inlier_mask).ravel().astype(np.uint8)
+        
         # Limit number of matches for visualization
         if len(matches) > max_matches:
             # Sample matches uniformly
@@ -248,7 +256,7 @@ class HomographyVisualizer:
             )
             
             # Draw outliers separately
-            outlier_mask = (1 - inlier_mask).astype(bool)
+            outlier_mask = 1 - inlier_mask
             if np.any(outlier_mask):
                 match_img = cv2.drawMatches(
                     img1, kp1, img2, kp2, matches_to_draw, match_img,

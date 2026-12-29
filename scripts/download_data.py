@@ -37,9 +37,10 @@ ZENODO_RECORD_URL = f"{ZENODO_API_BASE}{ZENODO_RECORD_ID}"
 # File type mappings - updated based on actual Zenodo structure
 FILE_TYPES = {
     "all": None,  # Download everything
-    "raw": ["raw_thermal_images"],  # Raw TIFF images
-    "preprocessed": ["preprocessed_patches"],  # Preprocessed patches
-    "metadata": ["environmental_metadata", "Code.zip"],  # Metadata and code
+    "raw": ["Raw Dataset"],  # Raw TIFF images
+    "preprocessed": ["Preprocessed Dataset"],  # Enhanced 640x512 frames
+    "pairs": ["Homography Pairs"],  # 100 example pairs
+    "metadata": ["Metadata", "Code.zip"],  # Metadata and code
     "code": ["Code.zip"]  # Just the code/scripts
 }
 
@@ -251,7 +252,7 @@ File Types:
         "--type",
         type=str,
         default="all",
-        choices=["all", "raw", "preprocessed", "metadata", "code"],
+        choices=["all", "raw", "preprocessed", "pairs", "metadata", "code"],
         help="Type of files to download (default: all)"
     )
     

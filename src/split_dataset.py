@@ -1,5 +1,5 @@
 """
-Dataset Splitting for HR-ThermalPV
+Dataset Splitting for THED-PV
 Splits homography pairs into train/val/test sets with stratification
 """
 
@@ -22,10 +22,11 @@ class DatasetSplitter:
     
     def __init__(
         self,
-        train_ratio: float = 0.5,
-        val_ratio: float = 0.25,
-        test_ratio: float = 0.25,
-        seed: int = 42
+        train_ratio: float = 0.70,
+        val_ratio: float = 0.15,
+        test_ratio: float = 0.15,
+        seed: int = 42,
+        group_by: str = 'image'
     ):
         """
         Args:
@@ -43,7 +44,8 @@ class DatasetSplitter:
         self.test_ratio = test_ratio
         self.seed = seed
         
-        np.random.seed(seed)
+        self.group_by = group_by
+        self.rng = np.random.default_rng(seed)
         
         logger.info(f"Dataset splitter initialized:")
         logger.info(f"  Train: {train_ratio:.1%}")
@@ -69,43 +71,31 @@ class DatasetSplitter:
         self,
         samples: List[Path]
     ) -> Tuple[List[Path], List[Path], List[Path]]:
-        """Split samples ensuring temporal/condition stratification"""
-        
-        # Group samples by parent directory (preserves day/time structure)
-        groups = defaultdict(list)
-        for sample in samples:
-            # Get parent path up to day level
-            # e.g., .../2024-12-22/8am/10cm -> group by 2024-12-22/8am
-            parts = sample.parts
-            if len(parts) >= 3:
-                group_key = '/'.join(parts[-3:-1])  # Day/Time grouping
-            else:
-                group_key = 'unknown'
-            groups[group_key].append(sample)
-        
-        logger.info(f"Found {len(groups)} temporal groups for stratification")
-        
-        train_samples = []
-        val_samples = []
-        test_samples = []
-        
-        # Split each group proportionally
-        for group_key, group_samples in groups.items():
-            n = len(group_samples)
-            
-            # Shuffle within group
-            shuffled = np.random.permutation(group_samples)
-            
-            # Calculate split points
-            train_end = int(n * self.train_ratio)
-            val_end = train_end + int(n * self.val_ratio)
-            
-            train_samples.extend(shuffled[:train_end])
-            val_samples.extend(shuffled[train_end:val_end])
-            test_samples.extend(shuffled[val_end:])
-        
-        return train_samples, val_samples, test_samples
-    
+        """Split samples per capture session (stratification).
+
+        group_by='image' keeps all pairs of one source image in the same subset (recommended);
+        group_by='pair' shuffles individual pairs, so pairs of one image can be in several subsets.
+        """
+        strata = defaultdict(lambda: defaultdict(list))
+        for sample in sorted(samples):
+            source = self.get_sample_metadata(sample).get('source_image')
+            if source is None and self.group_by == 'image':
+                raise ValueError(f"{sample.name}: metadata has no source_image. "
+                                 "Regenerate the pairs or use --group_by pair.")
+            stratum = str(Path(source).parent) if source else 'all'
+            strata[stratum][source if self.group_by == 'image' else sample.name].append(sample)
+
+        logger.info(f"Found {len(strata)} capture sessions; grouping by {self.group_by}")
+        subsets = ([], [], [])
+        for key in sorted(strata):
+            groups = [strata[key][g] for g in sorted(strata[key])]
+            order = self.rng.permutation(len(groups))
+            a = round(len(groups) * self.train_ratio)
+            b = a + round(len(groups) * self.val_ratio)
+            for rank, index in enumerate(order):
+                subsets[0 if rank < a else 1 if rank < b else 2].extend(groups[index])
+        return subsets
+
     def copy_sample(self, src_dir: Path, dst_dir: Path):
         """Copy sample directory to destination"""
         dst_dir.mkdir(parents=True, exist_ok=True)
@@ -126,6 +116,7 @@ class DatasetSplitter:
         
         summary = {
             'seed': self.seed,
+            'group_by': self.group_by,
             'ratios': {
                 'train': self.train_ratio,
                 'val': self.val_ratio,
@@ -160,11 +151,12 @@ class DatasetSplitter:
 def split_dataset(
     input_dir: Path,
     output_dir: Path,
-    train_ratio: float = 0.5,
-    val_ratio: float = 0.25,
-    test_ratio: float = 0.25,
+    train_ratio: float = 0.70,
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
     seed: int = 42,
-    use_symlinks: bool = False
+    use_symlinks: bool = False,
+    group_by: str = 'image'
 ):
     """Split homography pairs dataset"""
     
@@ -183,7 +175,7 @@ def split_dataset(
         d.mkdir(parents=True, exist_ok=True)
     
     # Initialize splitter
-    splitter = DatasetSplitter(train_ratio, val_ratio, test_ratio, seed)
+    splitter = DatasetSplitter(train_ratio, val_ratio, test_ratio, seed, group_by)
     
     # Find all sample directories
     sample_dirs = [d for d in input_dir.iterdir() if d.is_dir() and d.name.startswith('sample_')]
@@ -229,20 +221,22 @@ def split_dataset(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Split HR-ThermalPV dataset into train/val/test"
+        description="Split THED-PV dataset into train/val/test"
     )
     parser.add_argument('--input_dir', type=str, required=True,
                         help='Directory with homography pairs')
     parser.add_argument('--output_dir', type=str, required=True,
                         help='Output directory for splits')
-    parser.add_argument('--train_ratio', type=float, default=0.5,
-                        help='Training set ratio (default: 0.5)')
-    parser.add_argument('--val_ratio', type=float, default=0.25,
-                        help='Validation set ratio (default: 0.25)')
-    parser.add_argument('--test_ratio', type=float, default=0.25,
-                        help='Test set ratio (default: 0.25)')
+    parser.add_argument('--train_ratio', type=float, default=0.70,
+                        help='Training set ratio (default: 0.70)')
+    parser.add_argument('--val_ratio', type=float, default=0.15,
+                        help='Validation set ratio (default: 0.15)')
+    parser.add_argument('--test_ratio', type=float, default=0.15,
+                        help='Test set ratio (default: 0.15)')
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed (default: 42)')
+    parser.add_argument('--group_by', choices=['image', 'pair'], default='image',
+                        help='Keep all pairs of a source image together (image, default) or shuffle pairs (pair)')
     parser.add_argument('--symlinks', action='store_true',
                         help='Use symlinks instead of copying (faster, less space)')
     
@@ -255,6 +249,7 @@ def main():
         val_ratio=args.val_ratio,
         test_ratio=args.test_ratio,
         seed=args.seed,
+        group_by=args.group_by,
         use_symlinks=args.symlinks
     )
 

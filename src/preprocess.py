@@ -1,10 +1,11 @@
 """
-Thermal Image Preprocessing Pipeline for HR-ThermalPV Dataset
+Thermal image preprocessing pipeline for THED-PV (paper Section IV.A).
 
-Implements the exact preprocessing methodology from the paper:
-- Paper Section: "Image Preprocessing" (Lines 114-143, Page 5-6)
-- Pipeline: Normalize → Glare Suppression → CLAHE → Bilateral → Shadow Correction → Sharpening
-- Output: 320×256 patches from 640×512 raw images
+Stages, in order, on a float image in [0, 1]:
+    scaling -> glare suppression -> CLAHE -> bilateral filter -> shadow correction -> sharpening
+
+The enhanced 640x512 frame is saved as a 16-bit TIFF; homography pairs are generated from it.
+With --save_patches the frame is also divided into four 320x256 quadrants (no resampling).
 """
 
 import cv2
@@ -14,6 +15,7 @@ import argparse
 import yaml
 from tqdm import tqdm
 import logging
+from skimage import exposure
 from typing import Tuple, Optional, List
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -21,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 class ThermalPreprocessor:
-    """Preprocessing pipeline following paper specifications (Lines 122-143, Page 6)"""
+    """Preprocessing pipeline of paper Section IV.A"""
     
     def __init__(self, config_path: Optional[str] = None):
         """
@@ -41,23 +43,23 @@ class ThermalPreprocessor:
         self._log_config()
     
     def _get_paper_defaults(self) -> dict:
-        """Default parameters from paper (Lines 123-142, Page 6)"""
+        """Default parameters (paper Table IV)"""
         return {
             'clahe': {
-                'clip_limit': 0.018,       # Paper Line 123
-                'tile_grid_size': [8, 8]   # Paper Line 124
+                'clip_limit': 0.018,
+                'tile_grid_size': [8, 8]
             },
             'bilateral': {
-                'd': 9,                     # Paper Line 128
-                'sigma_color': 0.015,       # Paper Line 129 (scaled internally)
-                'sigma_space': 8            # Paper Line 128
+                'd': 9,
+                'sigma_color': 0.015,
+                'sigma_space': 8
             },
             'glare': {
-                'threshold_factor': 2.0     # Paper Line 136: "mean + 2× standard deviation"
+                'threshold_factor': 2.0
             },
             'shadow': {
                 'enabled': True,
-                'kernel_divisor': 20        # Kernel size = image_size / 20
+                'grid': [8, 8]  # Window of one CLAHE tile, in grid units
             },
             'sharpening': {
                 'enabled': True,
@@ -98,169 +100,68 @@ class ThermalPreprocessor:
             raise ValueError(f"Failed to read image: {path}")
         return img
     
-    def normalize_to_8bit(self, img: np.ndarray) -> np.ndarray:
-        """
-        Step 1: Normalize 14-bit to 8-bit (Paper Lines 122-126, Page 6)
-        
-        Converts 14-bit thermal data (0-16383) to 8-bit (0-255).
-        """
-        img_min, img_max = img.min(), img.max()
-        
-        if img_max <= img_min:
-            logger.warning("Image has uniform intensity, returning zeros")
-            return np.zeros_like(img, dtype=np.uint8)
-        
-        img_norm = ((img.astype(np.float32) - img_min) / (img_max - img_min) * 255.0)
-        return img_norm.astype(np.uint8)
-    
+    @staticmethod
+    def scale(img: np.ndarray) -> np.ndarray:
+        """Scale to [0, 1] (float32)."""
+        img = img.astype(np.float32)
+        img = img - img.min()
+        peak = float(img.max())
+        if peak <= 0:
+            logger.warning("Image has uniform intensity")
+            return img
+        return img / peak
+
     def suppress_glare(self, img: np.ndarray) -> np.ndarray:
-        """
-        Step 2: Adaptive glare suppression (Paper Lines 134-136, Page 6)
-        
-        Quote: "Glare suppression was achieved by clamping pixel intensities
-        exceeding mean + 2× standard deviation to the glare threshold"
-        """
-        mean = np.mean(img)
-        std = np.std(img)
-        threshold = mean + (self.config['glare']['threshold_factor'] * std)
-        
-        # Clamp and renormalize
-        img_clamped = np.clip(img, 0, threshold)
-        
-        # Renormalize to full 0-255 range
-        if img_clamped.max() > 0:
-            img_norm = (img_clamped / img_clamped.max() * 255.0).astype(np.uint8)
-        else:
-            img_norm = img_clamped.astype(np.uint8)
-        
-        return img_norm
-    
+        """Stage 1: clamp at the frame mean + k * standard deviation, then rescale."""
+        k = self.config['glare']['threshold_factor']
+        return self.scale(np.minimum(img, img.mean() + k * img.std()))
+
     def apply_clahe(self, img: np.ndarray) -> np.ndarray:
+        """Stage 2: CLAHE. The clip limit is on scikit-image's normalized 0-1 scale.
+
+        OpenCV's createCLAHE uses a different scale, on which 0.018 has almost no effect.
         """
-        Step 3: CLAHE enhancement (Paper Lines 122-126, Page 6)
-        
-        Quote: "CLAHE implementation used a clip limit of 0.018 and operated
-        on small contextual regions"
-        """
-        clahe = cv2.createCLAHE(
-            clipLimit=self.config['clahe']['clip_limit'],
-            tileGridSize=tuple(self.config['clahe']['tile_grid_size'])
-        )
-        return clahe.apply(img)
-    
+        cols, rows = self.config['clahe']['tile_grid_size']
+        kernel = (max(img.shape[0] // rows, 1), max(img.shape[1] // cols, 1))
+        return exposure.equalize_adapthist(
+            np.clip(img, 0, 1), kernel_size=kernel,
+            clip_limit=self.config['clahe']['clip_limit']).astype(np.float32)
+
     def apply_bilateral_filter(self, img: np.ndarray) -> np.ndarray:
-        """
-        Step 4: Bilateral filtering (Paper Lines 127-131, Page 6)
-        
-        Quote: "Bilateral filter configured with spatial smoothing parameter
-        σ_spatial = 8 and radiometric smoothing parameter σ_color = 0.015"
-        """
-        # σ_color in config is 0-1 range, scale to 0-255 for OpenCV
-        sigma_color = self.config['bilateral']['sigma_color'] * 255
-        
-        return cv2.bilateralFilter(
-            img,
-            d=self.config['bilateral']['d'],
-            sigmaColor=sigma_color,
-            sigmaSpace=self.config['bilateral']['sigma_space']
-        )
-    
+        """Stage 3: edge-preserving denoising (sigma_color on the 0-1 scale)."""
+        c = self.config['bilateral']
+        return cv2.bilateralFilter(img.astype(np.float32), c['d'], c['sigma_color'], c['sigma_space'])
+
     def correct_shadows(self, img: np.ndarray) -> np.ndarray:
-        """
-        Step 5: Shadow correction (Paper Lines 136-138, Page 6)
-        
-        Quote: "Shadowed regions...were corrected via localized intensity
-        normalization to restore thermal consistency"
-        
-        Uses morphological opening to estimate background.
-        """
-        if not self.config['shadow']['enabled']:
+        """Stage 4: raise pixels below (local mean - local std) to that bound."""
+        c = self.config['shadow']
+        if not c['enabled']:
             return img
-        
-        # Convert to float [0, 1]
-        img_float = img.astype(np.float32) / 255.0
-        
-        # Adaptive kernel size based on image dimensions
-        kernel_size = max(img.shape) // self.config['shadow']['kernel_divisor']
-        kernel_size = kernel_size + 1 if kernel_size % 2 == 0 else kernel_size  # Ensure odd
-        
-        # Estimate background via morphological opening
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
-        background = cv2.morphologyEx(img_float, cv2.MORPH_OPEN, kernel)
-        
-        # Normalize by background
-        corrected = img_float / (background + 1e-6)
-        corrected = np.clip(corrected, 0, 1)
-        
-        return (corrected * 255).astype(np.uint8)
-    
+        cols, rows = c['grid']
+        window = ((img.shape[1] // cols) | 1, (img.shape[0] // rows) | 1)  # odd (width, height)
+        mean = cv2.blur(img, window)
+        std = np.sqrt(np.maximum(cv2.blur(img * img, window) - mean * mean, 0))
+        return np.maximum(img, mean - std)
+
     def sharpen_image(self, img: np.ndarray) -> np.ndarray:
-        """
-        Step 6: Sharpening via unsharp mask (Paper Lines 139-143, Page 6)
-        
-        Quote: "Feature-space optimization through...keypoint enhancement strategy"
-        
-        Final preprocessing step.
-        """
-        if not self.config['sharpening']['enabled']:
+        """Stage 5: unsharp mask, alpha * image + beta * blurred."""
+        c = self.config['sharpening']
+        if not c['enabled']:
             return img
-        
-        # Gaussian blur
-        blurred = cv2.GaussianBlur(img, (0, 0), self.config['sharpening']['sigma'])
-        
-        # Unsharp mask: sharp = α×original - β×blurred
-        sharpened = cv2.addWeighted(
-            img, self.config['sharpening']['alpha'],
-            blurred, self.config['sharpening']['beta'],
-            0
-        )
-        
-        return np.clip(sharpened, 0, 255).astype(np.uint8)
-    
+        blurred = cv2.GaussianBlur(img, (0, 0), c['sigma'])
+        return np.clip(c['alpha'] * img + c['beta'] * blurred, 0, 1)
+
     def preprocess_image(self, img: np.ndarray) -> np.ndarray:
-        """
-        Full 6-step preprocessing pipeline (Paper Figure 5, Page 5)
-        
-        Pipeline order:
-        1. Normalize to 8-bit
-        2. Glare suppression  
-        3. CLAHE enhancement
-        4. Bilateral filtering
-        5. Shadow correction
-        6. Sharpening
-        
-        Args:
-            img: Raw thermal image (14-bit or 8-bit)
-            
-        Returns:
-            Preprocessed 8-bit image
-        """
-        # Step 1: Normalize
-        img = self.normalize_to_8bit(img)
-        
-        # Step 2: Glare suppression
-        img = self.suppress_glare(img)
-        
-        # Step 3: CLAHE
-        img = self.apply_clahe(img)
-        
-        # Step 4: Bilateral filter
-        img = self.apply_bilateral_filter(img)
-        
-        # Step 5: Shadow correction
-        img = self.correct_shadows(img)
-        
-        # Step 6: Sharpening
-        img = self.sharpen_image(img)
-        
-        return img
-    
+        """Run the full pipeline. Returns the enhanced frame as uint16."""
+        x = self.scale(img)
+        for stage in (self.suppress_glare, self.apply_clahe, self.apply_bilateral_filter,
+                      self.correct_shadows, self.sharpen_image):
+            x = stage(x)
+        return np.round(np.clip(x, 0, 1) * 65535).astype(np.uint16)
+
     def quarter_image(self, img: np.ndarray) -> List[np.ndarray]:
         """
-        Divide 640×512 image into four 320×256 patches (Paper Line 183, Page 7)
-        
-        Quote: "Images were patched from their original 640x512 resolution
-        to a more manageable 320x256 resolution"
+        Divide the 640×512 frame into four 320×256 patches (no resampling)
         
         Returns patches in order: [top-left, top-right, bottom-left, bottom-right]
         """
@@ -286,9 +187,9 @@ class ThermalPreprocessor:
         
         return patches
     
-    def process_file(self, input_path: Path, output_dir: Path) -> List[Path]:
+    def process_file(self, input_path: Path, output_dir: Path, save_patches: bool = False) -> List[Path]:
         """
-        Process single thermal image: preprocess + quarter + save
+        Process one raw image and save the enhanced frame, or its four patches if save_patches is set
         
         Args:
             input_path: Path to input TIFF
@@ -299,10 +200,18 @@ class ThermalPreprocessor:
         """
         # Read
         img = self.read_thermal_image(input_path)
+        if np.mean(img == 0) > 0.01:
+            logger.warning(f"Blank or partly blank frame (clipped pixels, see data/clipped_frames.csv): {input_path.name}")
         
         # Preprocess
         img_processed = self.preprocess_image(img)
         
+        if not save_patches:
+            output_path = output_dir / input_path.name
+            if not cv2.imwrite(str(output_path), img_processed):
+                raise IOError(f"Failed to save: {output_path}")
+            return [output_path]
+
         # Quarter
         patches = self.quarter_image(img_processed)
         
@@ -323,7 +232,8 @@ class ThermalPreprocessor:
 def process_dataset(
     input_dir: Path,
     output_dir: Path,
-    config_path: Optional[str] = None
+    config_path: Optional[str] = None,
+    save_patches: bool = False
 ):
     """
     Process entire dataset with progress tracking
@@ -345,13 +255,13 @@ def process_dataset(
     preprocessor = ThermalPreprocessor(config_path)
     
     # Find all TIFF files
-    tiff_files = sorted(list(input_dir.rglob("*.tiff")) + list(input_dir.rglob("*.tif")))
+    tiff_files = sorted(p for p in input_dir.rglob("*") if p.suffix.lower() in (".tif", ".tiff"))
     
     if not tiff_files:
         raise ValueError(f"No TIFF files found in {input_dir}")
     
     logger.info(f"\nFound {len(tiff_files)} thermal images")
-    logger.info(f"Expected output: {len(tiff_files) * 4} patches\n")
+    logger.info(f"Expected output: {len(tiff_files) * (4 if save_patches else 1)} files\n")
     
     # Process
     total_patches = 0
@@ -364,7 +274,7 @@ def process_dataset(
         output_subdir.mkdir(parents=True, exist_ok=True)
         
         try:
-            saved = preprocessor.process_file(tiff_path, output_subdir)
+            saved = preprocessor.process_file(tiff_path, output_subdir, save_patches)
             total_patches += len(saved)
         except Exception as e:
             logger.error(f"Failed {tiff_path.name}: {e}")
@@ -375,7 +285,7 @@ def process_dataset(
     logger.info("Preprocessing Complete")
     logger.info(f"{'='*60}")
     logger.info(f"  Processed: {len(tiff_files) - len(failed)}/{len(tiff_files)} images")
-    logger.info(f"  Output patches: {total_patches}")
+    logger.info(f"  Output files: {total_patches}")
     logger.info(f"  Output directory: {output_dir}")
     
     if failed:
@@ -389,17 +299,16 @@ def process_dataset(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="HR-ThermalPV Image Preprocessing Pipeline",
+        description="THED-PV Image Preprocessing Pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-Pipeline (Paper Figure 5, Page 5):
-  1. Normalize 14-bit → 8-bit
-  2. Glare suppression (mean + 2σ threshold)
-  3. CLAHE (clip=0.018, tiles=8×8)
-  4. Bilateral filter (d=9, σ_color=0.015, σ_space=8)
-  5. Shadow correction (morphological)
-  6. Sharpening (unsharp mask)
-  7. Quarter to 320×256 patches
+Pipeline (paper Section IV.A):
+  0. Scale to [0, 1]
+  1. Glare suppression (frame mean + 2 std)
+  2. CLAHE (clip limit 0.018, 8x8 grid of tiles)
+  3. Bilateral filter (sigma_color=0.015, sigma_space=8)
+  4. Shadow correction (local mean - std lower bound)
+  5. Sharpening (unsharp mask)
 
 Example:
   python src/preprocess.py \\
@@ -411,13 +320,16 @@ Example:
     parser.add_argument('--input_dir', type=str, required=True,
                         help='Input directory with raw thermal images')
     parser.add_argument('--output_dir', type=str, required=True,
-                        help='Output directory for preprocessed patches')
+                        help='Output directory for enhanced frames')
     parser.add_argument('--config', type=str, default=None,
                         help='Config YAML file (optional, uses paper defaults)')
     
+    parser.add_argument('--save_patches', action='store_true',
+                        help='Save four 320x256 patches per image instead of the full enhanced frame')
+    
     args = parser.parse_args()
     
-    process_dataset(args.input_dir, args.output_dir, args.config)
+    process_dataset(args.input_dir, args.output_dir, args.config, args.save_patches)
 
 
 if __name__ == "__main__":

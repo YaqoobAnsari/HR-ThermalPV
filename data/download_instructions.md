@@ -16,10 +16,11 @@ The THED-PV dataset consists of the following components:
 
 | Component | Description | Approximate Size |
 |-----------|-------------|------------------|
-| **Raw Thermal Images** | 12,460 high-resolution thermal images (640×512, 14-bit TIFF) | ~22-24 GB |
-| **Preprocessed Patches** | 49,840 preprocessed patches (320×256) | ~2-3 GB |
-| **Environmental Metadata** | CSV files with environmental measurements | ~50-100 MB |
-| **Code.zip** | Complete preprocessing and generation scripts | ~50-100 MB |
+| **Raw Thermal Images** | 12,052 high-resolution thermal images (640×512, 14-bit TIFF) | 22.8 GB |
+| **Preprocessed Images** | 12,052 enhanced images (640×512, 16-bit TIFF) | 3.8 GB |
+| **Homography Pairs** | 100 example pairs (generate the full set with `src/generate_homography_pairs.py`) | 3.2 MB |
+| **Environmental Metadata** | CSV files with environmental measurements | 84 KB |
+| **Code.zip** | Complete preprocessing and generation scripts | 16 KB |
 
 **Note**: File sizes are approximate and may vary slightly from the exact values on Zenodo.
 
@@ -61,7 +62,7 @@ python scripts/download_data.py --output ./data --type all
 python scripts/download_data.py --output ./data/raw --type raw
 ```
 
-**Preprocessed patches only:**
+**Preprocessed images only:**
 ```bash
 python scripts/download_data.py --output ./data/preprocessed --type preprocessed
 ```
@@ -92,7 +93,7 @@ python scripts/download_data.py --help
 
 Options:
 - `--output DIR` : Output directory (required)
-- `--type TYPE` : File type to download (all/raw/preprocessed/metadata/code)
+- `--type TYPE` : File type to download (all/raw/preprocessed/pairs/metadata/code)
 - `--force` : Force re-download even if files exist
 
 ---
@@ -233,9 +234,10 @@ After downloading, your directory should look like this:
 
 ```
 data/
-├── raw_thermal_images.zip         # or extracted folders
-├── preprocessed_patches.zip       # or extracted folders
-├── environmental_metadata.zip     # or extracted folders
+├── Raw Dataset.zip
+├── Preprocessed Dataset.zip
+├── Homography Pairs.zip           # 100 example pairs
+├── Metadata.zip
 └── Code.zip                       # Scripts and code
 ```
 
@@ -317,7 +319,7 @@ Before downloading, ensure you have adequate storage:
 | Component | Required Space |
 |-----------|----------------|
 | Raw images | ~24 GB |
-| Preprocessed patches | ~3 GB |
+| Preprocessed images | ~4 GB |
 | Metadata + Code | ~0.2 GB |
 | **Total** | **~27 GB** |
 | **Recommended** | **40+ GB** (for processing) |
@@ -429,10 +431,10 @@ If you encounter issues not covered in this guide:
 If you use this dataset, please cite:
 
 ```bibtex
-@article{yaqoob2025thedpv,
+@dataset{yaqoob2025thedpv,
   title={THED-PV: A High-Resolution Multi-Perspective Thermal Imaging Dataset for Photovoltaic Homography Estimation},
   author={Yaqoob, Mohammed and Ansari, Mohammed Yusuf and Pillai, Dhanup Somasekharan and Flushing, Eduardo Feo},
-  journal={Nature Scientific Data},
+  publisher={Zenodo},
   year={2025},
   doi={10.5281/zenodo.17404247},
   url={https://doi.org/10.5281/zenodo.17404247}

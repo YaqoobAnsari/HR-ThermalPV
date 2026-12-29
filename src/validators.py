@@ -62,28 +62,28 @@ class ImageValidator:
     @staticmethod
     def validate_preprocessed_patch(patch_path: Path) -> Dict:
         """
-        Validate preprocessed 8-bit patch (320×256)
+        Validate an enhanced frame (640×512) or patch (320×256), 16-bit
         
         Returns dict with 'valid' boolean and 'errors' list
         """
         result = {'valid': True, 'errors': []}
         
         try:
-            img = cv2.imread(str(patch_path), cv2.IMREAD_GRAYSCALE)
+            img = cv2.imread(str(patch_path), cv2.IMREAD_UNCHANGED)
             
             if img is None:
                 result['errors'].append(f"Cannot read patch: {patch_path.name}")
                 result['valid'] = False
                 return result
             
-            # Check dimensions (320×256)
-            if img.shape != (256, 320):
-                result['errors'].append(f"Wrong dimensions {img.shape}, expected (256, 320)")
+            # Check dimensions
+            if img.shape not in ((512, 640), (256, 320)):
+                result['errors'].append(f"Wrong dimensions {img.shape}, expected (512, 640) or (256, 320)")
                 result['valid'] = False
             
-            # Check dtype (uint8)
-            if img.dtype != np.uint8:
-                result['errors'].append(f"Wrong dtype {img.dtype}, expected uint8")
+            # Check dtype
+            if img.dtype != np.uint16:
+                result['errors'].append(f"Wrong dtype {img.dtype}, expected uint16")
                 result['valid'] = False
             
             # Check not blank
@@ -92,7 +92,7 @@ class ImageValidator:
                 result['valid'] = False
             
             # Check has contrast
-            if img.std() < 5:
+            if img.std() < 5 * 257:
                 result['errors'].append(f"Very low contrast (std={img.std():.2f})")
                 result['valid'] = False
             
@@ -148,7 +148,7 @@ class HomographyValidator:
                 result['valid'] = False
             
             # Check no black padding in patch_B
-            if np.any(patch_B == 0):
+            if np.mean(patch_B == 0) > 0.01:  # isolated zeros occur in enhanced images
                 black_count = np.sum(patch_B == 0)
                 result['errors'].append(f"patch_B has {black_count} black pixels (padding)")
                 result['valid'] = False
@@ -246,7 +246,7 @@ class DatasetValidator:
             'errors': []
         }
         
-        patches = list(data_dir.rglob("*_patch*.tiff"))
+        patches = [p for p in data_dir.rglob("*") if p.suffix.lower() in (".tif", ".tiff")]
         result['total_patches'] = len(patches)
         
         if expected_count and len(patches) < expected_count * 0.95:
